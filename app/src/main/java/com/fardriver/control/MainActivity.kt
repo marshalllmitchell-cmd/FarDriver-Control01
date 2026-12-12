@@ -299,6 +299,7 @@ class MainActivity:ComponentActivity() {
         setContent {
             var h by remember { mutableStateOf(Health()) }
             var setup by remember { mutableStateOf(loadSetup(this@MainActivity)) }
+              var calibration by remember { mutableStateOf(FarDriverCalibrationV11.load(this@MainActivity)) }
             var exportStatus by remember { mutableStateOf("") }
             val exporter=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
                 exportStatus=if(uri!=null && client?.export(uri)==true) "CSV exported" else "Export cancelled or failed"
@@ -314,13 +315,13 @@ class MainActivity:ComponentActivity() {
             }
             var clock by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
             LaunchedEffect(Unit) { while(true) { delay(1000);clock=SystemClock.elapsedRealtime();client?.tick() } }
-            AppUi(h,clock,setup,{ setup=it;storeSetup(this@MainActivity,it) },scan,{ client?.toggleLog() },
+            AppUi(h,clock,setup,{ setup=it;storeSetup(this@MainActivity,it) },calibration,{ calibration=it;FarDriverCalibrationV11.save(this@MainActivity,it) },scan,{ client?.toggleLog() },
                 { client?.filePath() ?: "No log created" },{ exporter.launch(client?.fileName() ?: "fardriver_ble.csv") },exportStatus)
         }
     }
     override fun onDestroy() { client?.close();super.onDestroy() }
 }
-@Composable private fun AppUi(h:Health,clock:Long,setup:Setup,save:(Setup)->Unit,scan:()->Unit,toggle:()->Unit,path:()->String,export:()->Unit,exportStatus:String) {
+@Composable private fun AppUi(h:Health,clock:Long,setup:Setup,save:(Setup)->Unit,calibration:FarDriverCalibrationV11.Setup,saveCalibration:(FarDriverCalibrationV11.Setup)->Unit,scan:()->Unit,toggle:()->Unit,path:()->String,export:()->Unit,exportStatus:String) {
     var page by remember { mutableStateOf("Ride") }
     var menu by remember { mutableStateOf(false) }
     var popup by remember { mutableStateOf<Issue?>(null) }
@@ -345,10 +346,10 @@ class MainActivity:ComponentActivity() {
                 if(wide && menu) Column(Modifier.width(145.dp)) { tabs.forEach { t->TextButton(onClick={ page=t;menu=false }) { Text(t) } } }
                 LazyColumn(Modifier.weight(1f)) { item {
                     when(page) {
-                        "Ride"->RideScreen(h,clock)
+                        "Ride"->RideScreen(h,clock,calibration)
                         "Tuning"->TuningScreen(setup,{ popup=it },{ page="My Setup" })
-                        "Diagnostics"->DiagnosticsScreen(h,clock,scan,toggle,path,export,exportStatus,setup,{ popup=it })
-                        else->SetupScreen(setup,save)
+                        "Diagnostics"->DiagnosticsScreen(h,clock,scan,toggle,path,export,exportStatus,setup,calibration,{ popup=it })
+                        else->SetupScreen(setup,save,calibration,saveCalibration)
                     }
                 } }
             }
@@ -385,32 +386,39 @@ private fun fresh(h:Health,clock:Long,key:String):Double? {
     return h.values[key]
 }
 private fun reading(h:Health,clock:Long,key:String,decimals:Int=1):String? = fresh(h,clock,key)?.let { "%1$.${decimals}f".format(Locale.US,it) }
-@Composable private fun RideScreen(h:Health,clock:Long) {
+private fun calibrated(h:Health,clock:Long,setup:FarDriverCalibrationV11.Setup):FarDriverCalibrationV11.Result {
+    val live=h.values.filterKeys { fresh(h,clock,it)!=null }
+    return FarDriverCalibrationV11.calibrate(live,setup)
+}
+private fun display(value:Double?,decimals:Int=1):String? =
+    value?.takeIf { it.isFinite() }?.let { "%1$.${decimals}f".format(Locale.US,it) }
+@Composable private fun RideScreen(h:Health,clock:Long,calibration:FarDriverCalibrationV11.Setup) {
+    val c=calibrated(h,clock,calibration)
     Text("RIDE  •  LIVE MONITOR",color=pale,fontSize=12.sp)
     Text("Live values: GraphPage.cs mapping • new-format CRC unverified • not for riding/tuning",color=amber,fontSize=10.sp)
     Spacer(Modifier.height(6.dp))
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        RideGauge("SPEED","MPH","— km/h",false,Modifier.weight(1f),null)
-        RideGauge("MOTOR SPEED","RAW","source units",true,Modifier.weight(1f),reading(h,clock,"motorSpeedRaw",0))
+        RideGauge("SPEED","MPH","provisional",false,Modifier.weight(1f),display(c.mph))
+        RideGauge("MOTOR SPEED",if(c.motorRpm!=null) "RPM" else "RAW",if(c.motorRpm!=null) "provisional" else "source units",true,Modifier.weight(1f),display(c.motorRpm,0) ?: reading(h,clock,"motorSpeedRaw",0))
     }
     Spacer(Modifier.height(8.dp));Text("ELECTRICAL",color=blue,fontWeight=FontWeight.Bold,fontSize=14.sp)
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-        RideMetric("Battery","V",Modifier.weight(1f),reading(h,clock,"batteryVolts"))
-        RideMetric("Battery Current","A",Modifier.weight(1f),reading(h,clock,"batteryAmps"))
-        RideMetric("Power","kW",Modifier.weight(1f),reading(h,clock,"powerKw",2))
+        RideMetric("Battery","V",Modifier.weight(1f),display(c.voltageV))
+        RideMetric("Battery Current","A",Modifier.weight(1f),display(c.currentA))
+        RideMetric("Power","kW",Modifier.weight(1f),display(c.powerW?.div(1000.0),2))
     }
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)) {
         RideMetric("Phase A","A",Modifier.weight(1f),reading(h,clock,"phaseAAmps"))
         RideMetric("Phase C","A",Modifier.weight(1f),reading(h,clock,"phaseCAmps"))
     }
     Panel("DRIVE STATUS") { Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-        RideStatus("THROTTLE","— %",Modifier.weight(1f))
+        RideStatus("THROTTLE",display(c.throttlePercent)?.let { "$it %" } ?: "— %",Modifier.weight(1f))
         RideStatus("MODE","Unknown",Modifier.weight(1f))
         RideStatus("DIRECTION","Unknown",Modifier.weight(1f))
     } }
     Panel("TEMPERATURE") { Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-        RideTemperature("Controller",Modifier.weight(1f),fresh(h,clock,"controllerC"))
-        RideTemperature("Motor",Modifier.weight(1f),fresh(h,clock,"motorC"))
+        RideTemperature("Controller",Modifier.weight(1f),c.controllerTempC)
+        RideTemperature("Motor",Modifier.weight(1f),c.motorTempC)
     } }
 }
 @Composable private fun RideGauge(label:String,unit:String,secondary:String,tach:Boolean,modifier:Modifier,value:String?) {
@@ -549,7 +557,8 @@ private val demoGroups=listOf(
     }
     Text("Demo profiles reset on app restart. No hardware commands sent.",color=pale,fontSize=11.sp)
 }
-@Composable private fun DiagnosticsScreen(h:Health,clock:Long,scan:()->Unit,toggle:()->Unit,path:()->String,export:()->Unit,exportStatus:String,setup:Setup,show:(Issue)->Unit) {
+@Composable private fun DiagnosticsScreen(h:Health,clock:Long,scan:()->Unit,toggle:()->Unit,path:()->String,export:()->Unit,exportStatus:String,setup:Setup,calibration:FarDriverCalibrationV11.Setup,show:(Issue)->Unit) {
+    val c=calibrated(h,clock,calibration)
     val age=if(h.lastPacketAt>0) (clock-h.lastPacketAt).coerceAtLeast(0L)/1000.0 else null
     val duration=if(h.connectedAt>0) (clock-h.connectedAt).coerceAtLeast(0L)/1000L else 0L
     val rate=h.recentPackets.count { clock-it<=5000L }/5.0
@@ -579,6 +588,14 @@ private val demoGroups=listOf(
         keys.forEach { (key,label)->Text("$label: ${reading(h,clock,key,if(key=="powerKw") 2 else 1) ?: "—"}",fontSize=12.sp) }
         Text("Source mapping from GraphPage.cs. New-format CRC not verified. Readings are experimental and must not guide riding or tuning.",color=amber,fontSize=11.sp)
     }
+      Panel("CALIBRATION STATUS • READ ONLY") {
+          Text("Calibrated voltage: ${display(c.voltageV) ?: "—"} V  •  current: ${display(c.currentA) ?: "—"} A",fontSize=12.sp)
+          Text("Calculated power: ${display(c.powerW?.div(1000.0),2) ?: "—"} kW",fontSize=12.sp)
+          Text("Motor RPM: ${display(c.motorRpm,0) ?: "Unverified"}  •  Speed: ${display(c.mph) ?: "Unverified"} MPH",fontSize=12.sp)
+          Text("Throttle: ${display(c.throttlePercent) ?: "Unverified"} %",fontSize=12.sp)
+          c.warnings.distinct().forEach { Text("⚠ $it",color=amber,fontSize=11.sp) }
+          Text("Conversions are provisional. No controller parameter writes.",color=amber,fontSize=11.sp)
+      }
     Panel("FRAME VALIDATION") {
         Text("16-byte AA envelopes: ${h.validEnvelopes}\nOther notifications: ${h.invalidEnvelopes}",fontSize=12.sp)
         Text("Legacy checksum verified only when reported CHECKSUM_OK. New-format trailer remains unverified.",color=amber,fontSize=11.sp)
@@ -595,8 +612,9 @@ private val demoGroups=listOf(
     }
     Panel("BEFORE / AFTER COMPARISON") { Text("Requires validated ride measurements.",fontSize=12.sp) }
 }
-@Composable private fun SetupScreen(saved:Setup,save:(Setup)->Unit) {
+@Composable private fun SetupScreen(saved:Setup,save:(Setup)->Unit,calibration:FarDriverCalibrationV11.Setup,saveCalibration:(FarDriverCalibrationV11.Setup)->Unit) {
     var draft by remember(saved) { mutableStateOf(saved) }
+    var calDraft by remember(calibration) { mutableStateOf(calibration) }
     var notice by remember { mutableStateOf("") }
     Text("MY SETUP",color=blue,fontSize=20.sp,fontWeight=FontWeight.Bold)
     Text("Stored locally. Enter verified manufacturer specifications.",color=pale,fontSize=12.sp)
@@ -614,11 +632,55 @@ private val demoGroups=listOf(
         SetupField("Motor make/model",draft.motor) { draft=draft.copy(motor=it) }
         SetupField("Verified motor temperature limit (°C)",draft.motorLimit,true) { draft=draft.copy(motorLimit=it) }
     }
-    Button(onClick={ save(draft);notice="My Setup saved locally" },modifier=Modifier.fillMaxWidth()) { Text("SAVE MY SETUP") }
+      Panel("LIVE TELEMETRY CALIBRATION") {
+          Text("These values are per-vehicle, stored locally. Blank means unknown. Verify RPM signal type and gearing before trusting speed.",color=amber,fontSize=11.sp)
+          SetupField("Tire outside diameter (in)",calDraft.tireDiameterInches?.toString() ?: "",true) {
+              calDraft=calDraft.copy(tireDiameterInches=it.toDoubleOrNull())
+          }
+          SetupField("Motor pole pairs (unknown: blank)",calDraft.polePairs?.toString() ?: "",true) {
+              calDraft=calDraft.copy(polePairs=it.toIntOrNull())
+          }
+          SetupField("Motor rotations per wheel rotation",calDraft.motorToWheelRatio?.toString() ?: "",true) {
+              calDraft=calDraft.copy(motorToWheelRatio=it.toDoubleOrNull())
+          }
+          Text("Raw speed signal verified as RPM?",color=pale,fontSize=12.sp)
+          Row(verticalAlignment=Alignment.CenterVertically) {
+              Checkbox(checked=calDraft.speedSignalIsRpm,onCheckedChange={ calDraft=calDraft.copy(speedSignalIsRpm=it) })
+              Text("Yes, verified",fontSize=12.sp)
+          }
+          Text("RPM signal type",color=pale,fontSize=12.sp)
+          listOf(null to "Unknown",false to "Mechanical RPM",true to "Electrical RPM").forEach { (mode,label)->
+              Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.clickable { calDraft=calDraft.copy(rpmSignalIsElectrical=mode) }) {
+                  RadioButton(selected=calDraft.rpmSignalIsElectrical==mode,onClick={ calDraft=calDraft.copy(rpmSignalIsElectrical=mode) })
+                  Text(label,fontSize=12.sp)
+              }
+          }
+          SetupField("Raw speed multiplier",calDraft.speedMultiplier.toString(),true) {
+              calDraft=calDraft.copy(speedMultiplier=it.toDoubleOrNull() ?: 1.0)
+          }
+          SetupField("Voltage multiplier",calDraft.voltageMultiplier.toString(),true) {
+              calDraft=calDraft.copy(voltageMultiplier=it.toDoubleOrNull() ?: 1.0)
+          }
+          SetupField("Current multiplier",calDraft.currentMultiplier.toString(),true) {
+              calDraft=calDraft.copy(currentMultiplier=it.toDoubleOrNull() ?: 1.0)
+          }
+          SetupField("Motor temperature offset (°C)",calDraft.motorTempOffsetC.toString(),true) {
+              calDraft=calDraft.copy(motorTempOffsetC=it.toDoubleOrNull() ?: 0.0)
+          }
+          SetupField("Controller temperature offset (°C)",calDraft.controllerTempOffsetC.toString(),true) {
+              calDraft=calDraft.copy(controllerTempOffsetC=it.toDoubleOrNull() ?: 0.0)
+          }
+      }
+      Button(onClick={ save(draft);saveCalibration(calDraft.copy(vehicle=draft.vehicle,motor=draft.motor,controller=draft.controller));notice="My Setup and calibration saved locally" },modifier=Modifier.fillMaxWidth()) { Text("SAVE MY SETUP") }
     Text(notice,color=green,fontSize=12.sp)
 }
 @Composable private fun SetupField(label:String,value:String,numeric:Boolean=false,update:(String)->Unit) {
-    OutlinedTextField(value,onValueChange={ text->if(!numeric || (text.length<=10 && text.all { it.isDigit() || it=='.' })) update(text) },
-        label={ Text(label,fontSize=12.sp) },singleLine=true,modifier=Modifier.fillMaxWidth().padding(bottom=7.dp),
+    var text by remember(label) { mutableStateOf(value) }
+    OutlinedTextField(text,onValueChange={ next->
+        if(!numeric || (next.length<=12 && next.count { it=='.' }<=1 && next.count { it=='-' }<=1 && next.withIndex().all { (i,c)->c.isDigit() || c=='.' || (c=='-' && i==0) })) {
+            text=next
+            update(next)
+        }
+    },label={ Text(label,fontSize=12.sp) },singleLine=true,modifier=Modifier.fillMaxWidth().padding(bottom=7.dp),
         keyboardOptions=KeyboardOptions(keyboardType=if(numeric) KeyboardType.Decimal else KeyboardType.Text))
 }
