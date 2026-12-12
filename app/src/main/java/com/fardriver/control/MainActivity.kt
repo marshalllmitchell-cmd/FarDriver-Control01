@@ -288,7 +288,7 @@ private fun issues(s:Setup):List<Issue> {
     return listOf(
         if(b==null || m==null) Issue("Battery/BMS limits need verification","Manufacturer-verified continuous discharge limits are missing.","Enter battery and BMS limits in My Setup.")
         else Issue("Battery current compatibility","Saved continuous limits: battery ${b.toInt()} A and BMS ${m.toInt()} A. Actual tune settings have not been read.","Verify manufacturer ratings and controller configuration before tuning."),
-        Issue("Motor temperature protection","Saved motor limit: ${s.motorLimit.ifBlank { "unknown" }} °C. Sensor readings and ratings require verification.","Confirm motor temperature sensor and manufacturer's limit."),
+        Issue("Motor temperature protection","Saved motor limit: ${s.motorLimit.toDoubleOrNull()?.let { "%.1f".format(Locale.US,it*1.8+32) } ?: "unknown"} °F. Sensor readings and ratings require verification.","Confirm motor temperature sensor and manufacturer's limit."),
         Issue("Regenerative braking","Battery charging limits and controller regen parameters are not verified.","Confirm BMS charging capability before tuning regeneration.")
     )
 }
@@ -496,7 +496,7 @@ private fun display(value:Double?,decimals:Int=1):String? =
     Column(modifier.background(Color(0xFF163B55),RoundedCornerShape(9.dp)).padding(8.dp)) {
         Text((if(label=="Motor") "⚙ " else "▦ ")+label,color=pale,fontSize=11.sp)
         Spacer(Modifier.height(9.dp))
-        Text(celsius?.let { "%.0f °F (%.0f °C)".format(Locale.US,it*1.8+32,it) } ?: "— °F (— °C)",color=Color.White,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
+        Text(celsius?.let { "%.0f °F".format(Locale.US,it*1.8+32) } ?: "— °F",color=Color.White,fontSize=13.sp,fontWeight=FontWeight.SemiBold)
     }
 }
 
@@ -584,8 +584,12 @@ private val demoGroups=listOf(
         Text("Decoder: ${h.lastDecode}",color=pale,fontSize=11.sp)
         val keys=listOf("batteryVolts" to "Battery voltage (V)","batteryAmps" to "Battery current (A)","powerKw" to "Power (kW)",
             "phaseAAmps" to "Phase A (A)","phaseCAmps" to "Phase C (A)","motorSpeedRaw" to "Motor speed (source raw)",
-            "controllerC" to "Controller (°C)","motorC" to "Motor (°C)","throttleVolts" to "Throttle voltage (V)")
-        keys.forEach { (key,label)->Text("$label: ${reading(h,clock,key,if(key=="powerKw") 2 else 1) ?: "—"}",fontSize=12.sp) }
+            "controllerC" to "Controller (°F)","motorC" to "Motor (°F)","throttleVolts" to "Throttle voltage (V)")
+        keys.forEach { (key,label)->
+            val raw = fresh(h,clock,key)
+            val shown = if(key=="controllerC" || key=="motorC") display(raw?.times(1.8)?.plus(32.0)) else reading(h,clock,key,if(key=="powerKw") 2 else 1)
+            Text("$label: ${shown ?: "—"}",fontSize=12.sp)
+        }
         Text("Source mapping from GraphPage.cs. New-format CRC not verified. Readings are experimental and must not guide riding or tuning.",color=amber,fontSize=11.sp)
     }
       Panel("CALIBRATION STATUS • READ ONLY") {
@@ -630,7 +634,7 @@ private val demoGroups=listOf(
     }
     Panel("MOTOR") {
         SetupField("Motor make/model",draft.motor) { draft=draft.copy(motor=it) }
-        SetupField("Verified motor temperature limit (°C)",draft.motorLimit,true) { draft=draft.copy(motorLimit=it) }
+        SetupField("Verified motor temperature limit (°F)",draft.motorLimit.toDoubleOrNull()?.let { "%.1f".format(Locale.US,it*1.8+32) } ?: "",true) { draft=draft.copy(motorLimit=it.toDoubleOrNull()?.let { f -> ((f-32.0)/1.8).toString() } ?: "") }
     }
       Panel("LIVE TELEMETRY CALIBRATION") {
           Text("These values are per-vehicle, stored locally. Blank means unknown. Verify RPM signal type and gearing before trusting speed.",color=amber,fontSize=11.sp)
@@ -640,9 +644,24 @@ private val demoGroups=listOf(
           SetupField("Motor pole pairs (unknown: blank)",calDraft.polePairs?.toString() ?: "",true) {
               calDraft=calDraft.copy(polePairs=it.toIntOrNull())
           }
-          SetupField("Motor rotations per wheel rotation",calDraft.motorToWheelRatio?.toString() ?: "",true) {
-              calDraft=calDraft.copy(motorToWheelRatio=it.toDoubleOrNull())
+          Text("DRIVETRAIN TYPE",color=blue,fontSize=12.sp)
+          listOf("direct" to "Direct-drive hub (1:1)","chain" to "Chain drive", "belt" to "Belt drive", "geared_hub" to "Geared hub", "multi_stage" to "Multi-stage gearing").forEach { (type,label) ->
+              Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.clickable { calDraft=calDraft.copy(driveType=type) }) {
+                  RadioButton(selected=calDraft.driveType==type,onClick={ calDraft=calDraft.copy(driveType=type) })
+                  Text(label,fontSize=12.sp)
+              }
           }
+          if(calDraft.driveType=="chain" || calDraft.driveType=="belt" || calDraft.driveType=="multi_stage") {
+              SetupField("Drive sprocket/pulley teeth",calDraft.frontTeeth?.toString() ?: "",true) { calDraft=calDraft.copy(frontTeeth=it.toIntOrNull()) }
+              SetupField("Driven sprocket/pulley teeth",calDraft.rearTeeth?.toString() ?: "",true) { calDraft=calDraft.copy(rearTeeth=it.toIntOrNull()) }
+          }
+          if(calDraft.driveType=="geared_hub" || calDraft.driveType=="multi_stage") {
+              Text("Internal reduction must come from verified motor specifications.",color=amber,fontSize=11.sp)
+              SetupField("Internal reduction (motor turns per output turn)",calDraft.internalReduction?.toString() ?: "",true) { calDraft=calDraft.copy(internalReduction=it.toDoubleOrNull()) }
+          }
+          val computedRatio=FarDriverCalibrationV11.effectiveMotorToWheelRatio(calDraft)
+          Text("Calculated motor-to-wheel ratio: ${display(computedRatio,3) ?: "Not configured"}",color=pale,fontSize=12.sp)
+          Text("Speed remains provisional until RPM signal and gearing are verified.",color=amber,fontSize=11.sp)
           Text("Raw speed signal verified as RPM?",color=pale,fontSize=12.sp)
           Row(verticalAlignment=Alignment.CenterVertically) {
               Checkbox(checked=calDraft.speedSignalIsRpm,onCheckedChange={ calDraft=calDraft.copy(speedSignalIsRpm=it) })
@@ -664,11 +683,11 @@ private val demoGroups=listOf(
           SetupField("Current multiplier",calDraft.currentMultiplier.toString(),true) {
               calDraft=calDraft.copy(currentMultiplier=it.toDoubleOrNull() ?: 1.0)
           }
-          SetupField("Motor temperature offset (°C)",calDraft.motorTempOffsetC.toString(),true) {
-              calDraft=calDraft.copy(motorTempOffsetC=it.toDoubleOrNull() ?: 0.0)
+          SetupField("Motor temperature offset (°F)",(calDraft.motorTempOffsetC*1.8).toString(),true) {
+              calDraft=calDraft.copy(motorTempOffsetC=(it.toDoubleOrNull() ?: 0.0)/1.8)
           }
-          SetupField("Controller temperature offset (°C)",calDraft.controllerTempOffsetC.toString(),true) {
-              calDraft=calDraft.copy(controllerTempOffsetC=it.toDoubleOrNull() ?: 0.0)
+          SetupField("Controller temperature offset (°F)",(calDraft.controllerTempOffsetC*1.8).toString(),true) {
+              calDraft=calDraft.copy(controllerTempOffsetC=(it.toDoubleOrNull() ?: 0.0)/1.8)
           }
       }
       Button(onClick={ save(draft);saveCalibration(calDraft.copy(vehicle=draft.vehicle,motor=draft.motor,controller=draft.controller));notice="My Setup and calibration saved locally" },modifier=Modifier.fillMaxWidth()) { Text("SAVE MY SETUP") }
