@@ -3,11 +3,7 @@ package com.fardriver.control
 import android.content.Context
 import kotlin.math.PI
 
-/**
- * Read-only telemetry calibration layer. No controller writes.
- * Use the same field keys that FarDriverTelemetryDecoder emits.
- * Unknown source units remain unknown until checked against a reference.
- */
+/** Read-only telemetry calibration. Never writes to the controller. */
 object FarDriverCalibrationV11 {
     private const val PREFS = "fardriver_my_setup_calibration_v11"
 
@@ -17,6 +13,7 @@ object FarDriverCalibrationV11 {
         val controller: String = "",
         val tireDiameterInches: Double? = null,
         val polePairs: Int? = null,
+        val motorToWheelRatio: Double? = null, // motor revolutions per wheel revolution
         val rpmSignalIsElectrical: Boolean? = null,
         val speedSignalIsRpm: Boolean = false,
         val speedMultiplier: Double = 1.0,
@@ -52,6 +49,7 @@ object FarDriverCalibrationV11 {
             controller = p.getString("controller", "") ?: "",
             tireDiameterInches = p.getFloat("tire_diameter_in", 0f).toDouble().takeIf { it in 4.0..40.0 },
             polePairs = poles,
+            motorToWheelRatio = p.getFloat("motor_to_wheel_ratio", 0f).toDouble().takeIf { it.isFinite() && it > 0.0 },
             rpmSignalIsElectrical = rpmMode,
             speedSignalIsRpm = p.getBoolean("speed_is_rpm", false),
             speedMultiplier = p.getFloat("speed_multiplier", 1f).toDouble().coerceIn(0.001, 1000.0),
@@ -67,8 +65,9 @@ object FarDriverCalibrationV11 {
             .putString("vehicle", setup.vehicle)
             .putString("motor", setup.motor)
             .putString("controller", setup.controller)
-            .putFloat("tire_diameter_in", (setup.tireDiameterInches?.takeIf { it in 4.0..40.0 } ?: 0.0).toFloat())
+            .putFloat("tire_diameter_in", (setup.tireDiameterInches?.takeIf { it.isFinite() && it in 4.0..40.0 } ?: 0.0).toFloat())
             .putInt("pole_pairs", setup.polePairs?.takeIf { it in 1..100 } ?: 0)
+            .putFloat("motor_to_wheel_ratio", (setup.motorToWheelRatio?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0).toFloat())
             .putString("rpm_mode", when (setup.rpmSignalIsElectrical) { true -> "electrical"; false -> "mechanical"; null -> "unknown" })
             .putBoolean("speed_is_rpm", setup.speedSignalIsRpm)
             .putFloat("speed_multiplier", setup.speedMultiplier.coerceIn(0.001, 1000.0).toFloat())
@@ -79,7 +78,7 @@ object FarDriverCalibrationV11 {
             .apply()
     }
 
-    /** raw keys match the current decoder; freshness filtering belongs in MainActivity. */
+    /** Field keys must match FarDriverTelemetryDecoder; caller filters stale values. */
     fun calibrate(raw: Map<String, Double>, setup: Setup): Result {
         fun field(key: String): Double? = raw[key]?.takeIf { it.isFinite() }
         val warnings = mutableListOf<String>()
@@ -94,10 +93,12 @@ object FarDriverCalibrationV11 {
             setup.rpmSignalIsElectrical == true && setup.polePairs != null -> sourceRpm * setup.speedMultiplier / setup.polePairs
             else -> { warnings += "RPM source/pole pairs unverified"; null }
         }
-        val mph = if (mechanicalRpm != null && setup.tireDiameterInches != null)
-            mechanicalRpm * PI * setup.tireDiameterInches / 63360.0 * 60.0 else null
-        if (setup.tireDiameterInches == null) warnings += "Tire outside diameter not configured"
-        // Do not invent scaling for undecoded throttle or temperature fields.
+        val ratio = setup.motorToWheelRatio?.takeIf { it.isFinite() && it > 0.0 }
+        val tire = setup.tireDiameterInches?.takeIf { it.isFinite() && it in 4.0..40.0 }
+        val mph = if (mechanicalRpm != null && ratio != null && tire != null)
+            (mechanicalRpm / ratio) * PI * tire * 60.0 / 63360.0 else null
+        if (tire == null) warnings += "Tire outside diameter not configured"
+        if (ratio == null) warnings += "Motor-to-wheel ratio not configured"
         return Result(
             voltageV = v, currentA = a, powerW = watts,
             motorRpm = mechanicalRpm, mph = mph,
